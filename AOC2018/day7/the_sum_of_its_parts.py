@@ -1,14 +1,15 @@
 import argparse
+import graphlib
 import re
 import sched
 from collections import defaultdict
 from heapq import heappop, heappush
 from pathlib import Path
 
-PATTERN = r"^Step (\w+) must be finished before step (\w+) can begin.$"
+PATTERN = r"^Step (\w+) must be finished before step (\w+) can begin\.$"
 
 
-def letter_time(letter, base):
+def task_duration(letter, base):
     return base + ord(letter) - ord("A") + 1
 
 
@@ -30,88 +31,54 @@ def main():
     parser.add_argument("--workers", type=int, default=5)
     args = parser.parse_args()
 
-    requirements = defaultdict(set)
-    enables = defaultdict(set)
-
+    graph = defaultdict(set)
     for line in args.input.read_text().splitlines():
-        match = re.match(PATTERN, line)
-        needed, enable = match.groups()
-        requirements[enable].add(needed)
-        enables[needed].add(enable)
+        needed, enable = re.match(PATTERN, line).groups()
+        graph[enable].add(needed)
 
     order = ""
-    possible = []
-    for x in enables:
-        if x in requirements:
-            continue
-        heappush(possible, x)
-    while possible:
-        item = heappop(possible)
+    sorter = graphlib.TopologicalSorter(graph)
+    sorter.prepare()
+    awaiting = []
+    while awaiting or sorter.is_active():
+        for ready in sorter.get_ready():
+            heappush(awaiting, ready)
+        item = heappop(awaiting)
         order += item
-        for maybe_enabled in enables[item]:
-            if requires := requirements.get(maybe_enabled):
-                requires.remove(item)
-                if not requires:
-                    heappush(possible, maybe_enabled)
-                    del requirements[maybe_enabled]
-    print(order)
+        sorter.done(item)
+    print(f"The order of tasks is {order}")
 
-    workers = [i + 1 for i in range(args.workers)]
+    workers = args.workers
+    delay = args.delay
     timer = Timer()
-    requirements = defaultdict(set)
-    enables = defaultdict(set)
+    sorter = graphlib.TopologicalSorter(graph)
+    sorter.prepare()
+    awaiting = []
 
-    for line in args.input.read_text().splitlines():
-        match = re.match(PATTERN, line)
-        needed, enable = match.groups()
-        requirements[enable].add(needed)
-        enables[needed].add(enable)
-
-    possible = []
-    for x in enables:
-        if x in requirements:
-            continue
-        heappush(possible, x)
     scheduler = sched.scheduler(timer.now, timer.sleep)
 
-    def complete_task(task, worker):
-        print(f"Completing task {task} on {worker} at time {timer.now()}")
-        workers.append(worker)
-        for maybe_enabled in enables[task]:
-            if requires := requirements.get(maybe_enabled):
-                requires.remove(task)
-                if not requires:
-                    heappush(possible, maybe_enabled)
-                    del requirements[maybe_enabled]
+    def schedule_tasks():
+        nonlocal workers
+        for ready in sorter.get_ready():
+            heappush(awaiting, ready)
 
-        # If there are more tasks that complete at the same time
-        if scheduler._queue and scheduler._queue[0][0] == timer.now():
-            return
-
-        while workers and possible:
-            worker = workers.pop()
-            task = heappop(possible)
-            duration = letter_time(task, args.delay)
+        while workers and awaiting:
+            workers -= 1
+            task = heappop(awaiting)
+            duration = task_duration(task, delay)
             scheduler.enter(
-                duration,
-                priority=ord(task),
-                action=complete_task,
-                argument=(task, worker),
+                duration, priority=0, action=complete_task, argument=(task,)
             )
 
-    while workers and possible:
-        worker = workers.pop()
-        task = heappop(possible)
-        duration = letter_time(task, args.delay)
-        scheduler.enter(
-            duration,
-            priority=ord(task),
-            action=complete_task,
-            argument=(task, worker),
-        )
+    def complete_task(task):
+        nonlocal workers
+        workers += 1
+        sorter.done(task)
+        scheduler.enter(0, priority=1, action=schedule_tasks)
 
+    schedule_tasks()
     scheduler.run()
-    print(timer.now())
+    print(f"All work is completed after {timer.now()} seconds.")
 
 
 if __name__ == "__main__":
